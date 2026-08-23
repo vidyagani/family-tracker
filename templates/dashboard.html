@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Family Live Tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root{
+    --ink:#12211b; --paper:#f4f8f5; --leaf:#1f7a4d; --leaf-dark:#155c39;
+    --amber:#c8791f; --line:#dbe6df; --grey:#8a978f;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%; margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
+  #map{position:absolute; inset:0; z-index:0;}
+
+  .topbar{
+    position:absolute; top:0; left:0; right:0; z-index:10;
+    padding:16px 16px 40px; background:linear-gradient(180deg, rgba(244,248,245,.97) 55%, rgba(244,248,245,0));
+    pointer-events:none;
+  }
+  .topbar h1{font-size:18px; margin:0; color:var(--ink); pointer-events:auto;}
+  .topbar .sub{font-size:12px; color:var(--grey); margin-top:2px; pointer-events:auto;}
+
+  .sheet{
+    position:absolute; left:0; right:0; bottom:0; z-index:10;
+    background:#fff; border-radius:20px 20px 0 0; box-shadow:0 -8px 24px rgba(18,33,27,.12);
+    max-height:46%; overflow-y:auto; padding:10px 14px 18px;
+  }
+  .grabber{width:36px; height:4px; background:var(--line); border-radius:4px; margin:6px auto 10px;}
+
+  .person-row{
+    display:flex; align-items:center; gap:12px; padding:10px 6px; border-radius:14px;
+    cursor:pointer; transition:background .15s ease;
+  }
+  .person-row:active{background:#f2f7f3}
+  .avatar{
+    width:42px; height:42px; border-radius:50%; display:flex; align-items:center; justify-content:center;
+    font-weight:700; color:#fff; font-size:15px; flex-shrink:0;
+  }
+  .person-info{flex:1; min-width:0}
+  .person-name{font-size:15px; font-weight:600; color:var(--ink)}
+  .person-status{font-size:12.5px; color:var(--grey); margin-top:1px; display:flex; align-items:center; gap:6px}
+  .live-dot{width:7px; height:7px; border-radius:50%; background:var(--leaf); flex-shrink:0; animation:pulse 1.4s infinite;}
+  .offline-dot{width:7px; height:7px; border-radius:50%; background:var(--grey); flex-shrink:0;}
+  @keyframes pulse{0%{opacity:1}50%{opacity:.25}100%{opacity:1}}
+  .chip{
+    font-size:11px; font-weight:700; padding:4px 9px; border-radius:100px; flex-shrink:0;
+  }
+  .chip.live{background:#eaf5ee; color:var(--leaf-dark);}
+  .chip.stale{background:#fdf3e4; color:var(--amber);}
+  .chip.off{background:#f2f3f2; color:var(--grey);}
+
+  .marker-pin{
+    width:34px; height:34px; border-radius:50% 50% 50% 0; transform:rotate(-45deg);
+    display:flex; align-items:center; justify-content:center; box-shadow:0 3px 8px rgba(0,0,0,.25);
+    border:2px solid #fff;
+  }
+  .marker-pin span{transform:rotate(45deg); color:#fff; font-weight:700; font-size:13px;}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="topbar">
+  <h1>Family Live Tracker</h1>
+  <div class="sub">Locations shared with consent · updates every few seconds</div>
+</div>
+
+<div class="sheet">
+  <div class="grabber"></div>
+  <div id="personList"></div>
+</div>
+
+<script>
+const members = {{ members | tojson }};
+const DASH_KEY = {{ key | tojson }};
+const COLORS = ['#1f7a4d', '#c8791f', '#2f6fa8', '#a3312a', '#7a4fb5', '#0f8a8a'];
+
+function colorFor(id) {
+  let hash = 0;
+  for (const ch of id) hash = (hash * 31 + ch.charCodeAt(0)) % COLORS.length;
+  return COLORS[hash];
+}
+
+function initials(name) {
+  return name.trim().split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase();
+}
+
+const map = L.map('map', { zoomControl: false }).setView([12.9716, 77.5946], 12);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors',
+  maxZoom: 19
+}).addTo(map);
+L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+const markers = {};
+let hasFitBounds = false;
+
+function pinIcon(name, color) {
+  return L.divIcon({
+    className: '',
+    html: `<div class="marker-pin" style="background:${color}"><span>${initials(name)}</span></div>`,
+    iconSize: [34, 34],
+    iconAnchor: [17, 30]
+  });
+}
+
+function fmtAgo(sec) {
+  if (sec == null) return 'Never shared';
+  if (sec < 60) return 'Live · updated just now';
+  if (sec < 3600) return `Live · updated ${Math.floor(sec/60)}m ago`;
+  return `Offline · last seen ${Math.floor(sec/3600)}h ago`;
+}
+
+function statusChip(p) {
+  if (p.lat == null) return { cls: 'off', text: 'No data' };
+  if (p.seconds_ago < 90 && p.sharing) return { cls: 'live', text: 'LIVE' };
+  if (p.seconds_ago < 3600) return { cls: 'stale', text: 'IDLE' };
+  return { cls: 'off', text: 'OFFLINE' };
+}
+
+async function refresh() {
+  let data;
+  try {
+    const res = await fetch(`/api/locations?key=${encodeURIComponent(DASH_KEY)}`);
+    data = await res.json();
+  } catch (e) { return; }
+
+  const listEl = document.getElementById('personList');
+  listEl.innerHTML = '';
+  const boundsPts = [];
+
+  data.forEach(p => {
+    const color = colorFor(p.id);
+    const chip = statusChip(p);
+
+    // Map marker
+    if (p.lat != null) {
+      const latlng = [p.lat, p.lng];
+      boundsPts.push(latlng);
+      if (markers[p.id]) {
+        markers[p.id].setLatLng(latlng);
+      } else {
+        markers[p.id] = L.marker(latlng, { icon: pinIcon(p.name, color) })
+          .addTo(map)
+          .bindPopup(`<b>${p.name}</b><br>${fmtAgo(p.seconds_ago)}`);
+      }
+    }
+
+    // Bottom sheet row
+    const row = document.createElement('div');
+    row.className = 'person-row';
+    row.innerHTML = `
+      <div class="avatar" style="background:${color}">${initials(p.name)}</div>
+      <div class="person-info">
+        <div class="person-name">${p.name}</div>
+        <div class="person-status">
+          <span class="${chip.cls === 'live' ? 'live-dot' : 'offline-dot'}"></span>
+          ${fmtAgo(p.seconds_ago)}
+        </div>
+      </div>
+      <div class="chip ${chip.cls}">${chip.text}</div>
+    `;
+    if (p.lat != null) {
+      row.addEventListener('click', () => {
+        map.setView([p.lat, p.lng], 15, { animate: true });
+        markers[p.id].openPopup();
+      });
+    }
+    listEl.appendChild(row);
+  });
+
+  if (!hasFitBounds && boundsPts.length) {
+    map.fitBounds(boundsPts, { padding: [60, 60] });
+    hasFitBounds = true;
+  }
+}
+
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>
